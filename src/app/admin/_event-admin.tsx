@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { archiveEvent, createIncident, createMaintenance, deleteIncidentUpdate, editIncident, editIncidentUpdate, editMaintenance, editMaintenanceUpdate, updateIncident, updateMaintenance } from "@/modules/admin/actions";
+import { archiveEvent, createIncident, createMaintenance, deleteIncidentUpdate, deleteMaintenanceUpdate, editIncident, editIncidentUpdate, editMaintenance, editMaintenanceUpdate, updateIncident, updateMaintenance } from "@/modules/admin/actions";
 import { INITIAL_EVENT_ACTION_STATE, type EventActionState } from "@/modules/admin/event-validation";
 import { LocalDateTimeField, RichTextField } from "./_event-fields";
 import { DialogForm } from "./_dialog-form";
@@ -265,13 +265,36 @@ function MaintenanceForm({ item, services, defaultAffectsUptime, onSuccess }: { 
   </form>;
 }
 
+function MaintenanceUpdateFields({ item, state, defaultStatus, defaultScope, effectiveAt }: {
+  item: MaintenanceItem;
+  state: EventActionState;
+  defaultStatus: MaintenanceStatus;
+  defaultScope: "current" | "timeline";
+  effectiveAt: string;
+}) {
+  const [status, setStatus] = useState(() => stateValue(state, "status", defaultStatus) as MaintenanceStatus);
+  const [scope, setScope] = useState(() => stateValue(state, "statusScope", defaultScope));
+  return <>
+    <label className={styles.field}>Status<select name="status" value={status} onChange={(event) => setStatus(event.currentTarget.value as MaintenanceStatus)}>
+      <option value="scheduled">Scheduled</option><option value="in_progress">In progress</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option>
+    </select></label>
+    <label className={styles.field}>Apply status to<select name="statusScope" value={scope} onChange={(event) => setScope(event.currentTarget.value === "current" ? "current" : "timeline")}>
+      <option value="current">Maintenance and timeline entry</option><option value="timeline">Timeline entry only</option>
+    </select></label>
+    <LocalDateTimeField label="Update date and time" name="effectiveAt" required defaultValue={stateValue(state, "effectiveAt", effectiveAt)} />
+    {scope === "current" && <>
+      <LocalDateTimeField label="Actual start" name="actualStartAt" required={status === "in_progress" || status === "completed"} defaultValue={stateValue(state, "actualStartAt", item.actualStartAt ?? "")} />
+      <LocalDateTimeField label="Actual end" name="actualEndAt" required={status === "completed"} defaultValue={stateValue(state, "actualEndAt", item.actualEndAt ?? "")} />
+    </>}
+  </>;
+}
+
 function MaintenanceUpdateForm({ item, onSuccess }: { item: MaintenanceItem; onSuccess?: () => void }) {
   const [state, formAction, pending] = useActionState(updateMaintenance, INITIAL_EVENT_ACTION_STATE);
+  const [effectiveAt] = useState(() => new Date().toISOString());
   useEffect(() => { if (state.status === "success") onSuccess?.(); }, [onSuccess, state.submissionId, state.status]);
-  return <form action={formAction} className={styles.form}><input type="hidden" name="id" value={item.id} />
-    <label className={styles.field}>Status<select name="status" defaultValue={stateValue(state, "status", item.status)}><option value="scheduled">Scheduled</option><option value="in_progress">In progress</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></label>
-    <LocalDateTimeField label="Update date and time" name="effectiveAt" required defaultValue={stateValue(state, "effectiveAt", new Date().toISOString())} />
-    <LocalDateTimeField label="Actual start" name="actualStartAt" defaultValue={stateValue(state, "actualStartAt", item.actualStartAt ?? "")} /><LocalDateTimeField label="Actual end" name="actualEndAt" defaultValue={stateValue(state, "actualEndAt", item.actualEndAt ?? "")} />
+  return <form key={state.submissionId} action={formAction} className={styles.form}><input type="hidden" name="id" value={item.id} />
+    <MaintenanceUpdateFields item={item} state={state} defaultStatus={item.status} defaultScope="current" effectiveAt={effectiveAt} />
     <RichTextField label="English update" name="messageEn" required defaultValue={stateValue(state, "messageEn")} />
     <RichTextField label="Italian update" name="messageIt" required defaultValue={stateValue(state, "messageIt")} />
     {!item.isPublished && <label className={`${styles.check} ${styles.full}`}><input type="checkbox" name="publish" defaultChecked={stateValue(state, "publish") === "on"} />Publish maintenance</label>}
@@ -290,14 +313,13 @@ export function MaintenanceAdmin({ services, current, past, defaultAffectsUptime
 function MaintenanceUpdateEditForm({ maintenance, update, onSuccess }: { maintenance: MaintenanceItem; update: MaintenanceUpdateItem; onSuccess?: () => void }) {
   const [state, formAction, pending] = useActionState(editMaintenanceUpdate, INITIAL_EVENT_ACTION_STATE);
   useEffect(() => { if (state.status === "success") onSuccess?.(); }, [onSuccess, state.submissionId, state.status]);
-  return <form action={formAction} className={`${styles.form} ${styles.updateEditForm}`}>
+  return <form key={state.submissionId} action={formAction} className={`${styles.form} ${styles.updateEditForm}`}>
     <input type="hidden" name="maintenanceId" value={maintenance.id} />
     <input type="hidden" name="updateId" value={update.id} />
-    <label className={styles.field}>Status<select name="status" defaultValue={stateValue(state, "status", update.status)}><option value="scheduled">Scheduled</option><option value="in_progress">In progress</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></label>
-    <LocalDateTimeField label="Update date and time" name="effectiveAt" required defaultValue={stateValue(state, "effectiveAt", update.effectiveAt)} />
+    <MaintenanceUpdateFields item={maintenance} state={state} defaultStatus={update.status} defaultScope="timeline" effectiveAt={update.effectiveAt} />
     <RichTextField label="English update" name="messageEn" required defaultValue={stateValue(state, "messageEn", update.messageEn)} />
     <RichTextField label="Italian update" name="messageIt" required defaultValue={stateValue(state, "messageIt", update.messageIt)} />
-    <p className={`${styles.fieldHint} ${styles.full}`}>Corrections are not sent to subscribers. Use Update status to change the maintenance’s current status, or edit the maintenance separately to correct its timing.</p>
+    <p className={`${styles.fieldHint} ${styles.full}`}>Saving a correction skips subscriber notifications.</p>
     <FormStatus state={state} />
     <button className={`${styles.button} ${styles.full}`} disabled={pending}>{pending ? "Saving…" : "Save timeline update"}</button>
   </form>;
@@ -312,6 +334,12 @@ function MaintenanceUpdateRow({ maintenance, update, onSuccess }: { maintenance:
     </div>
     <div className={styles.rowActions}>
       <button type="button" className={styles.secondaryButton} aria-expanded={editing} onClick={() => setEditing((current) => !current)}>{editing ? "Cancel edit" : "Edit"}</button>
+      <ConfirmDelete
+        deleteAction={deleteMaintenanceUpdate}
+        fields={[{ name: "maintenanceId", value: maintenance.id }, { name: "updateId", value: update.id }]}
+        subject="timeline update"
+        message="This permanently removes the timeline entry. The maintenance keeps its current status."
+      />
     </div>
     {editing && <MaintenanceUpdateEditForm maintenance={maintenance} update={update} onSuccess={onSuccess} />}
   </div>;
@@ -319,7 +347,7 @@ function MaintenanceUpdateRow({ maintenance, update, onSuccess }: { maintenance:
 
 function MaintenanceUpdateManager({ item, onSuccess }: { item: MaintenanceItem; onSuccess?: () => void }) {
   return <div>
-    <p className={styles.panelIntro}>Edit individual entries from this maintenance’s timeline.</p>
+    <p className={styles.panelIntro}>Edit or delete entries from this maintenance’s timeline.</p>
     <div className={styles.updateList}>{item.updates.map((update) => <MaintenanceUpdateRow key={update.id} maintenance={item} update={update} onSuccess={onSuccess} />)}</div>
   </div>;
 }

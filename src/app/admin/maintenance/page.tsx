@@ -1,11 +1,11 @@
 import { loadEventFormData, loadMaintenances } from "@/modules/admin/data";
 import { requireAdmin } from "@/modules/auth/guard";
-import { PageHeader, Unavailable } from "../_components";
+import { Notice, PageHeader, Unavailable } from "../_components";
 import { MaintenanceAdmin } from "../_event-admin";
 
-export default async function MaintenancePage() {
+export default async function MaintenancePage({ searchParams }: { searchParams: Promise<{ error?: string; saved?: string }> }) {
   await requireAdmin();
-  const [formData, records] = await Promise.all([loadEventFormData(), loadMaintenances()]);
+  const [formData, records, params] = await Promise.all([loadEventFormData(), loadMaintenances(), searchParams]);
   if (!formData.available) return <><PageHeader title="Maintenance" description="Plan and record maintenance windows." /><Unavailable message={formData.message} /></>;
   if (!records.available) return <><PageHeader title="Maintenance" description="Plan and record maintenance windows." /><Unavailable message={records.message} /></>;
 
@@ -34,6 +34,7 @@ export default async function MaintenancePage() {
   const past = items.filter((item) => !currentIds.has(item.id));
   return <>
     <PageHeader title="Maintenance" description="Plan windows, edit event details, and record actual timing separately. Scheduled dates may be in the future; actual dates may not." />
+    <Notice {...params} />
     <MaintenanceAdmin services={formData.data.services} current={current} past={past} defaultAffectsUptime={formData.data.plannedMaintenanceAffectsUptime} />
   </>;
 }

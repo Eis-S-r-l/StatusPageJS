@@ -286,7 +286,7 @@ const incidentSchema = z.object({
 });
 
 function eventFailure(error: unknown, form: FormData): EventActionState {
-  return { status: "error", message: message(error), values: formValues(form) };
+  return { status: "error", message: message(error), values: formValues(form), submissionId: randomUUID() };
 }
 
 function eventSuccess(messageText: string): EventActionState {
@@ -558,6 +558,7 @@ export async function createMaintenance(_previous: EventActionState, form: FormD
 const maintenanceUpdateSchema = z.object({
   id: z.string().uuid(),
   status: z.enum(["scheduled", "in_progress", "completed", "cancelled"]),
+  statusScope: z.enum(["current", "timeline"]).optional(),
   actualStartAt: optionalUtcDate,
   actualEndAt: optionalUtcDate,
   effectiveAt: requiredUtcDate,
@@ -567,6 +568,28 @@ const maintenanceUpdateSchema = z.object({
   notifySubscribers: z.string().optional(),
 });
 
+function maintenanceStatusChanges(
+  maintenance: typeof maintenances.$inferSelect,
+  input: Pick<z.infer<typeof maintenanceUpdateSchema>, "status" | "effectiveAt" | "actualStartAt" | "actualEndAt">,
+  now: Date,
+) {
+  const timingError = validateMaintenanceTiming({
+    scheduledStartAt: maintenance.scheduledStartAt,
+    scheduledEndAt: maintenance.scheduledEndAt,
+    ...input,
+  }, now);
+  if (timingError) throw new SafeActionError(timingError);
+  if (input.status === "in_progress" && input.actualStartAt && input.actualStartAt > input.effectiveAt) throw new SafeActionError("The actual start cannot be after the update date.");
+  if (input.status === "completed" && input.actualEndAt && input.actualEndAt > input.effectiveAt) throw new SafeActionError("The actual end cannot be after the update date.");
+  return {
+    status: input.status,
+    // Keep the existing cutoff for submissions that rely on chronological ordering.
+    statusEffectiveAt: shouldApplyEffectiveUpdate(maintenance.statusEffectiveAt, input.effectiveAt) ? input.effectiveAt : maintenance.statusEffectiveAt,
+    actualStartAt: input.actualStartAt ?? null,
+    actualEndAt: input.actualEndAt ?? null,
+  };
+}
+
 export async function updateMaintenance(_previous: EventActionState, form: FormData): Promise<EventActionState> {
   const admin = await requireAdmin();
   try {
@@ -574,45 +597,44 @@ export async function updateMaintenance(_previous: EventActionState, form: FormD
     const db = getDb();
     const updateId = randomUUID();
     const now = new Date();
-    await db.transaction(async (tx) => {
-      const [maintenance] = await tx.select().from(maintenances).where(eq(maintenances.id, input.id)).limit(1);
+    const appliedToCurrent = await db.transaction(async (tx) => {
+      const [maintenance] = await tx.select().from(maintenances).where(eq(maintenances.id, input.id)).limit(1).for("update");
       if (!maintenance || maintenance.archivedAt) throw new SafeActionError("That maintenance event is no longer available.");
-      const timingError = validateMaintenanceTiming({ ...maintenance, ...input, actualStartAt: input.actualStartAt, actualEndAt: input.actualEndAt }, now);
-      if (timingError) throw new SafeActionError(timingError);
       const effectiveError = validateUpdateEffectiveAt(input.effectiveAt, now);
       if (effectiveError) throw new SafeActionError(effectiveError);
-      if (input.status === "in_progress" && input.actualStartAt && input.actualStartAt > input.effectiveAt) throw new SafeActionError("The actual start cannot be after the update date.");
-      if (input.status === "completed" && input.actualEndAt && input.actualEndAt > input.effectiveAt) throw new SafeActionError("The actual end cannot be after the update date.");
+      const appliesToCurrent = input.statusScope === undefined
+        ? shouldApplyEffectiveUpdate(maintenance.statusEffectiveAt, input.effectiveAt)
+        : input.statusScope === "current";
+      const statusChanges = input.statusScope === "timeline" ? undefined : maintenanceStatusChanges(maintenance, input, now);
       const links = await tx.select({ serviceId: maintenanceServices.serviceId }).from(maintenanceServices).where(eq(maintenanceServices.maintenanceId, input.id));
       const serviceIds = links.map((link) => link.serviceId);
       const publishing = Boolean(input.publish) && !maintenance.isPublished;
       const willBePublished = maintenance.isPublished || publishing;
-      const appliesToCurrent = shouldApplyEffectiveUpdate(maintenance.statusEffectiveAt, input.effectiveAt);
       const messageEn = sanitizeRichText(input.messageEn);
       const messageIt = sanitizeRichText(input.messageIt);
       await tx.update(maintenances).set({
-        ...(appliesToCurrent ? { status: input.status, statusEffectiveAt: input.effectiveAt, actualStartAt: input.actualStartAt ?? null, actualEndAt: input.actualEndAt ?? null } : {}),
+        ...(appliesToCurrent ? statusChanges : {}),
         isPublished: willBePublished,
         publishedAt: maintenance.publishedAt ?? (publishing ? now : null),
         updatedAt: now,
       }).where(eq(maintenances.id, input.id));
       if (publishing) await tx.update(maintenanceUpdates).set({ publishedAt: now, updatedAt: now }).where(and(eq(maintenanceUpdates.maintenanceId, input.id), isNull(maintenanceUpdates.publishedAt)));
       await tx.insert(maintenanceUpdates).values({ id: updateId, maintenanceId: input.id, status: input.status, messageEn, messageIt, effectiveAt: input.effectiveAt, publishedAt: willBePublished ? now : null });
-      await tx.insert(auditLogs).values({ actorSubject: admin.subject, action: "update", entityType: "maintenance", entityId: input.id, after: { status: input.status, effectiveAt: input.effectiveAt.toISOString(), actualStartAt: input.actualStartAt?.toISOString() ?? null, actualEndAt: input.actualEndAt?.toISOString() ?? null, notifySubscribers: Boolean(input.notifySubscribers) } });
+      await tx.insert(auditLogs).values({ actorSubject: admin.subject, action: "update", entityType: "maintenance", entityId: input.id, after: { status: input.status, effectiveAt: input.effectiveAt.toISOString(), actualStartAt: input.actualStartAt?.toISOString() ?? null, actualEndAt: input.actualEndAt?.toISOString() ?? null, appliedToCurrent: appliesToCurrent, notifySubscribers: Boolean(input.notifySubscribers) } });
       await recalculateAffectedServices(serviceIds, { tx, now });
       if (willBePublished && input.notifySubscribers) {
-        const labels = EVENT_STATUS_LABELS[input.status];
-        await enqueueEventNotifications({ kind: "maintenance", notificationType: "maintenance_announcement", versionKey: publishing ? undefined : updateId, sourceId: input.id, slug: maintenance.slug, serviceIds, titleEn: maintenance.titleEn, titleIt: maintenance.titleIt, descriptionEn: richTextToPlainText(publishing ? maintenance.descriptionEn : messageEn), descriptionIt: richTextToPlainText(publishing ? maintenance.descriptionIt : messageIt), descriptionHtmlEn: publishing ? maintenance.descriptionEn : messageEn, descriptionHtmlIt: publishing ? maintenance.descriptionIt : messageIt, ...labels, startsAt: input.actualStartAt ?? maintenance.scheduledStartAt, endsAt: input.actualEndAt ?? maintenance.scheduledEndAt }, { db: tx });
+        const labels = EVENT_STATUS_LABELS[publishing && !appliesToCurrent ? maintenance.status : input.status];
+        const timing = publishing && !appliesToCurrent ? maintenance : input;
+        await enqueueEventNotifications({ kind: "maintenance", notificationType: "maintenance_announcement", versionKey: publishing ? undefined : updateId, sourceId: input.id, slug: maintenance.slug, serviceIds, titleEn: maintenance.titleEn, titleIt: maintenance.titleIt, descriptionEn: richTextToPlainText(publishing ? maintenance.descriptionEn : messageEn), descriptionIt: richTextToPlainText(publishing ? maintenance.descriptionIt : messageIt), descriptionHtmlEn: publishing ? maintenance.descriptionEn : messageEn, descriptionHtmlIt: publishing ? maintenance.descriptionIt : messageIt, ...labels, startsAt: timing.actualStartAt ?? maintenance.scheduledStartAt, endsAt: timing.actualEndAt ?? maintenance.scheduledEndAt }, { db: tx });
       }
+      return appliesToCurrent;
     });
-    return eventSuccess("Maintenance status updated.");
+    return eventSuccess(appliedToCurrent ? "Maintenance status updated." : "Timeline update added.");
   } catch (error) { return eventFailure(error, form); }
 }
 
 const maintenanceUpdateEditSchema = maintenanceUpdateSchema.omit({
   id: true,
-  actualStartAt: true,
-  actualEndAt: true,
   publish: true,
   notifySubscribers: true,
 }).extend({
@@ -620,61 +642,85 @@ const maintenanceUpdateEditSchema = maintenanceUpdateSchema.omit({
   updateId: z.string().uuid(),
 });
 
+function maintenanceUpdateCondition(maintenanceId: string, updateId: string) {
+  return and(eq(maintenanceUpdates.id, updateId), eq(maintenanceUpdates.maintenanceId, maintenanceId));
+}
+
+function maintenanceUpdateAuditPayload(update: Pick<typeof maintenanceUpdates.$inferSelect, "maintenanceId" | "status" | "effectiveAt" | "messageEn" | "messageIt">) {
+  return {
+    maintenanceId: update.maintenanceId,
+    status: update.status,
+    effectiveAt: update.effectiveAt.toISOString(),
+    messageEn: update.messageEn,
+    messageIt: update.messageIt,
+  };
+}
+
 export async function editMaintenanceUpdate(_previous: EventActionState, form: FormData): Promise<EventActionState> {
   const admin = await requireAdmin();
   try {
     const input = maintenanceUpdateEditSchema.parse(values(form));
     const db = getDb();
     const now = new Date();
+    const appliesToCurrent = input.statusScope === "current";
     await db.transaction(async (tx) => {
-      const [[maintenance], [current]] = await Promise.all([
-        tx.select({ id: maintenances.id, archivedAt: maintenances.archivedAt })
-          .from(maintenances).where(eq(maintenances.id, input.maintenanceId)).limit(1),
-        tx.select().from(maintenanceUpdates).where(and(
-          eq(maintenanceUpdates.id, input.updateId),
-          eq(maintenanceUpdates.maintenanceId, input.maintenanceId),
-        )).limit(1),
-      ]);
+      const [maintenance] = await tx.select().from(maintenances).where(eq(maintenances.id, input.maintenanceId)).limit(1).for("update");
       if (!maintenance || maintenance.archivedAt) throw new SafeActionError("That maintenance event is no longer available.");
+      const updateCondition = maintenanceUpdateCondition(input.maintenanceId, input.updateId);
+      const [current] = await tx.select().from(maintenanceUpdates).where(updateCondition).limit(1);
       if (!current) throw new SafeActionError("That timeline update no longer exists.");
       const effectiveError = validateUpdateEffectiveAt(input.effectiveAt, now);
       if (effectiveError) throw new SafeActionError(effectiveError);
-      const messageEn = sanitizeRichText(input.messageEn);
-      const messageIt = sanitizeRichText(input.messageIt);
-      await tx.update(maintenanceUpdates).set({
+      const statusChanges = appliesToCurrent ? maintenanceStatusChanges(maintenance, input, now) : undefined;
+      const update = {
         status: input.status,
         effectiveAt: input.effectiveAt,
-        messageEn,
-        messageIt,
-        updatedAt: now,
-      }).where(and(
-        eq(maintenanceUpdates.id, input.updateId),
-        eq(maintenanceUpdates.maintenanceId, input.maintenanceId),
-      ));
-      await tx.update(maintenances).set({ updatedAt: now }).where(eq(maintenances.id, input.maintenanceId));
+        messageEn: sanitizeRichText(input.messageEn),
+        messageIt: sanitizeRichText(input.messageIt),
+      };
+      await tx.update(maintenanceUpdates).set({ ...update, updatedAt: now }).where(updateCondition);
+      await tx.update(maintenances).set({ ...statusChanges, updatedAt: now }).where(eq(maintenances.id, input.maintenanceId));
+      if (statusChanges) {
+        const links = await tx.select({ serviceId: maintenanceServices.serviceId }).from(maintenanceServices).where(eq(maintenanceServices.maintenanceId, input.maintenanceId));
+        await recalculateAffectedServices(links.map((link) => link.serviceId), { tx, now });
+      }
       await tx.insert(auditLogs).values({
         actorSubject: admin.subject,
         action: "edit",
         entityType: "maintenance_update",
         entityId: input.updateId,
-        before: {
-          maintenanceId: current.maintenanceId,
-          status: current.status,
-          effectiveAt: current.effectiveAt.toISOString(),
-          messageEn: current.messageEn,
-          messageIt: current.messageIt,
-        },
-        after: {
-          maintenanceId: input.maintenanceId,
-          status: input.status,
-          effectiveAt: input.effectiveAt.toISOString(),
-          messageEn,
-          messageIt,
-        },
+        before: maintenanceUpdateAuditPayload(current),
+        after: { ...maintenanceUpdateAuditPayload({ ...update, maintenanceId: input.maintenanceId }), ...(statusChanges && { maintenanceStatus: statusChanges.status }) },
       });
     });
-    return eventSuccess("Timeline update saved.");
+    return eventSuccess(appliesToCurrent ? "Timeline update and maintenance status saved." : "Timeline update saved.");
   } catch (error) { return eventFailure(error, form); }
+}
+
+export async function deleteMaintenanceUpdate(form: FormData) {
+  const admin = await requireAdmin();
+  const path = "/admin/maintenance";
+  try {
+    const input = maintenanceUpdateEditSchema.pick({ maintenanceId: true, updateId: true }).parse(values(form));
+    const now = new Date();
+    await getDb().transaction(async (tx) => {
+      const [maintenance] = await tx.select({ archivedAt: maintenances.archivedAt })
+        .from(maintenances).where(eq(maintenances.id, input.maintenanceId)).limit(1).for("update");
+      if (!maintenance || maintenance.archivedAt) throw new SafeActionError("That maintenance event is no longer available.");
+      const [deleted] = await tx.delete(maintenanceUpdates)
+        .where(maintenanceUpdateCondition(input.maintenanceId, input.updateId)).returning();
+      if (!deleted) throw new SafeActionError("That timeline update no longer exists.");
+      await tx.update(maintenances).set({ updatedAt: now }).where(eq(maintenances.id, input.maintenanceId));
+      await tx.insert(auditLogs).values({
+        actorSubject: admin.subject,
+        action: "delete",
+        entityType: "maintenance_update",
+        entityId: deleted.id,
+        before: maintenanceUpdateAuditPayload(deleted),
+      });
+    });
+  } catch (error) { finish(path, error); }
+  finish(path);
 }
 
 export async function editMaintenance(_previous: EventActionState, form: FormData): Promise<EventActionState> {
@@ -687,7 +733,7 @@ export async function editMaintenance(_previous: EventActionState, form: FormDat
     const db = getDb();
     const now = new Date();
     await db.transaction(async (tx) => {
-      const [current] = await tx.select().from(maintenances).where(eq(maintenances.id, input.id)).limit(1);
+      const [current] = await tx.select().from(maintenances).where(eq(maintenances.id, input.id)).limit(1).for("update");
       if (!current || current.archivedAt) throw new SafeActionError("That maintenance event is no longer available.");
       if (current.isPublished && input.status !== current.status) throw new SafeActionError("Use Update status to change the status of published maintenance.");
       const oldLinks = await tx.select({ serviceId: maintenanceServices.serviceId }).from(maintenanceServices).where(eq(maintenanceServices.maintenanceId, input.id));
